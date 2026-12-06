@@ -9,7 +9,7 @@ export default function SupportScreen() {
   const [amount, setAmount] = useState('2500');
   const [currency, setCurrency] = useState<'NGN' | 'USD'>('NGN');
   const [frequency, setFrequency] = useState<'once' | 'monthly'>('once');
-  const [provider, setProvider] = useState<'paystack' | 'flutterwave'>('paystack');
+  const [provider, setProvider] = useState<'paystack' | 'flutterwave' | 'monnify'>('flutterwave');
   const [purpose, setPurpose] = useState<'operations' | 'programmes' | 'charitable_assistance'>('operations');
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
@@ -25,6 +25,10 @@ export default function SupportScreen() {
     }
     if (!Number.isFinite(value) || value <= 0) {
       Alert.alert('Invalid amount', 'Enter a contribution amount greater than zero.');
+      return;
+    }
+    if (provider === 'monnify' && frequency === 'monthly') {
+      Alert.alert('Monthly giving unavailable', 'Monnify currently supports one-time contributions in this app. Choose Paystack or Flutterwave for monthly card contributions.');
       return;
     }
     setBusy(true);
@@ -128,18 +132,21 @@ export default function SupportScreen() {
         </View>
         <Text style={s.fieldLabel}>Contribution frequency</Text>
         <View style={s.frequencyRow}>
-          {(['once', 'monthly'] as const).map(value => <TouchableOpacity key={value} onPress={() => setFrequency(value)} style={[s.frequencyChip, frequency === value && s.frequencyChipActive]}><Text style={[s.frequencyText, frequency === value && s.frequencyTextActive]}>{value === 'once' ? 'One-time' : 'Monthly'}</Text></TouchableOpacity>)}
+          {(['once', 'monthly'] as const).map(value => <TouchableOpacity key={value} onPress={() => { setFrequency(value); if (value === 'monthly' && provider === 'monnify') setProvider('flutterwave'); }} style={[s.frequencyChip, frequency === value && s.frequencyChipActive]}><Text style={[s.frequencyText, frequency === value && s.frequencyTextActive]}>{value === 'once' ? 'One-time' : 'Monthly'}</Text></TouchableOpacity>)}
         </View>
         <Text style={s.fieldLabel}>Payment provider</Text>
         <View style={s.frequencyRow}>
-          {(['paystack', 'flutterwave'] as const).map(value => <TouchableOpacity key={value} onPress={() => setProvider(value)} style={[s.frequencyChip, provider === value && s.frequencyChipActive]}><Text style={[s.frequencyText, provider === value && s.frequencyTextActive]}>{value === 'paystack' ? 'Paystack' : 'Flutterwave'}</Text></TouchableOpacity>)}
+          {(['flutterwave', 'paystack', 'monnify'] as const).map(value => <TouchableOpacity key={value} onPress={() => setProvider(value)} style={[s.frequencyChip, provider === value && s.frequencyChipActive]}><Text style={[s.frequencyText, provider === value && s.frequencyTextActive]}>{value === 'paystack' ? 'Paystack' : value === 'flutterwave' ? 'Flutterwave' : 'Monnify'}</Text></TouchableOpacity>)}
         </View>
+        <Text style={s.smallNote}>
+          Flutterwave checkout can offer cards, OPay, bank transfer, USSD, NQR, eNaira and bank-account payment for eligible NGN accounts. Paystack displays the channels enabled on your merchant dashboard. Monnify checkout can offer cards, bank transfer, USSD and Pay with Moniepoint where enabled. The options shown at checkout depend on your provider account and approvals.
+        </Text>
         <TouchableOpacity onPress={startContribution} disabled={busy} style={[s.primaryButton, busy && s.disabled]}>
           <Text style={s.primaryButtonText}>{busy ? 'PLEASE WAIT...' : 'CONTINUE TO SECURE CHECKOUT'}</Text>
         </TouchableOpacity>
         {reference ? <Text selectable style={s.smallNote}>Your contribution reference: {reference}</Text> : null}
         <TouchableOpacity onPress={checkPaymentStatus} disabled={busy} style={s.statusButton}><Text style={s.statusButtonText}>CHECK PAYMENT STATUS</Text></TouchableOpacity>
-        <Text style={s.smallNote}>Monthly contributions renew automatically after your first successful payment. The provider processes future charges. Do not proceed until Catholic Life's payment account and fundraising activity are approved.</Text>
+        <Text style={s.smallNote}>Monthly contributions renew automatically after your first successful payment. Monthly giving is available only through Paystack or Flutterwave card checkout. Do not proceed until Catholic Life's payment account and fundraising activity are approved.</Text>
       </View>
 
       <View style={s.card}>
@@ -147,7 +154,7 @@ export default function SupportScreen() {
         <Text style={s.cardTitle}>Cancel a monthly contribution</Text>
         <Text style={s.body}>Enter the reference from your checkout and the same email address used to make the contribution. Cancellation is sent to the payment provider.</Text>
         <Text style={s.fieldLabel}>Contribution reference</Text>
-        <TextInput value={reference} onChangeText={setReference} autoCapitalize="none" placeholder="CLPS-... or CLFW-..." placeholderTextColor="#A99DA0" style={s.input} />
+        <TextInput value={reference} onChangeText={setReference} autoCapitalize="none" placeholder="CLPS-..., CLFW-... or CLMN-..." placeholderTextColor="#A99DA0" style={s.input} />
         <Text style={s.fieldLabel}>Donor email</Text>
         <TextInput value={cancelEmail} onChangeText={setCancelEmail} autoCapitalize="none" keyboardType="email-address" placeholder="Email used for the contribution" placeholderTextColor="#A99DA0" style={s.input} />
         <TouchableOpacity onPress={cancelMonthly} disabled={busy} style={[s.secondaryButton, busy && s.disabled]}><Text style={s.secondaryButtonText}>CANCEL MONTHLY CONTRIBUTION</Text></TouchableOpacity>

@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS donations (
   donor_email VARCHAR(255) NOT NULL,
   amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
   currency VARCHAR(3) NOT NULL CHECK (currency IN ('NGN','USD')),
-  provider VARCHAR(20) NOT NULL CHECK (provider IN ('paystack','flutterwave')),
+  provider VARCHAR(20) NOT NULL CHECK (provider IN ('paystack','flutterwave','monnify')),
   frequency VARCHAR(12) NOT NULL CHECK (frequency IN ('once','monthly')),
   purpose VARCHAR(32) NOT NULL CHECK (purpose IN ('operations','programmes','charitable_assistance')),
   status VARCHAR(20) NOT NULL DEFAULT 'initializing' CHECK (status IN ('initializing','pending','successful','failed','cancelled')),
@@ -176,3 +176,8 @@ CREATE TABLE IF NOT EXISTS donations (
 );
 CREATE INDEX IF NOT EXISTS donations_email_created_idx ON donations(donor_email, created_at DESC);
 CREATE INDEX IF NOT EXISTS donations_status_created_idx ON donations(status, created_at DESC);
+
+-- Allow Monnify as an additional one-time contribution provider on existing databases.
+ALTER TABLE donations DROP CONSTRAINT IF EXISTS donations_provider_check;
+ALTER TABLE donations ADD CONSTRAINT donations_provider_check
+  CHECK (provider IN ('paystack','flutterwave','monnify'));

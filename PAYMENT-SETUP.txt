@@ -1,0 +1,36 @@
+Catholic Life payment update
+=============================
+
+Included files
+- src/app/support.tsx: adds Monnify as a provider and explains supported checkout channels.
+- server/src/payment-routes.js: adds Monnify one-time checkout, server-side verification and signed webhook handling; expands Flutterwave NGN checkout channels.
+- server/sql/schema.sql: permits the monnify provider in donations.
+- server/src/index.js and server/package.json: included unchanged for project context.
+
+Required Render environment variables for Monnify
+- MONNIFY_API_KEY
+- MONNIFY_SECRET_KEY
+- MONNIFY_CONTRACT_CODE
+- MONNIFY_ENVIRONMENT=sandbox (use live only after completing provider approval and testing)
+- MONNIFY_REDIRECT_URL=https://catholic-life.onrender.com/api/payments/callback
+
+Optional:
+- MONNIFY_BASE_URL=https://sandbox.monnify.com
+  For live, use https://api.monnify.com. If MONNIFY_BASE_URL is omitted, it is selected from MONNIFY_ENVIRONMENT.
+
+Monnify webhook URL
+https://catholic-life.onrender.com/api/payments/webhooks/monnify
+
+Configure that URL under Developers > Webhook URLs > Transaction Completion in Monnify. The endpoint verifies the Monnify HMAC-SHA512 signature and then independently verifies the transaction through Monnify's API.
+
+Flutterwave
+For NGN one-time contributions, the hosted checkout is asked to offer card, bank transfer, USSD, OPay, NQR, eNaira, bank-account and internet-banking options. Enable the relevant channels in Flutterwave Dashboard > Settings > Business Preference > Payment methods. Account eligibility and approval determine what is actually shown. USD checkout is card-only. Monthly Flutterwave checkout remains card-only.
+
+Paystack
+Paystack hosted checkout displays the channels enabled for the merchant in the Paystack Dashboard. Enable the channels you are approved to accept. OPay and bank transfer availability is account-dependent.
+
+Important limitations
+- Monnify is one-time only in this implementation. Monthly contributions remain available through Paystack or Flutterwave.
+- Monnify's Pay with Moniepoint option is requested alongside card, account transfer, USSD and phone-number methods for NGN checkout. It appears only if Monnify has enabled it for your merchant account.
+- No provider secrets are included in this ZIP.
+- This code has been syntax-checked for the backend route, but it has not been tested against your live merchant credentials. Do not treat payment processing as production-verified until sandbox/live test transactions, webhook delivery and payment-status verification have all passed.

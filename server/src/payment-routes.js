@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import rateLimit from 'express-rate-limit';
 
 const CURRENCIES = new Set(['NGN', 'USD']);
+const PROVIDERS = new Set(['paystack', 'flutterwave', 'monnify']);
 const PURPOSES = new Set(['operations', 'programmes', 'charitable_assistance']);
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -48,6 +49,53 @@ async function providerRequest(url, secret, body, method = 'POST') {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+
+async function monnifyAccessToken() {
+  const apiKey = process.env.MONNIFY_API_KEY;
+  const secretKey = process.env.MONNIFY_SECRET_KEY;
+  if (!apiKey || !secretKey || !process.env.MONNIFY_CONTRACT_CODE) {
+    throw Object.assign(new Error('Monnify is not configured on the server.'), { status: 503 });
+  }
+  const baseUrl = process.env.MONNIFY_BASE_URL ||
+    (process.env.MONNIFY_ENVIRONMENT === 'live' ? 'https://api.monnify.com' : 'https://sandbox.monnify.com');
+  const credentials = Buffer.from(`${apiKey}:${secretKey}`).toString('base64');
+  const response = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    method: 'POST',
+    headers: { Authorization: `Basic ${credentials}`, Accept: 'application/json' }
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.requestSuccessful || !payload.responseBody?.accessToken) {
+    throw Object.assign(new Error('Monnify authentication failed.'), { status: 502 });
+  }
+  return { token: payload.responseBody.accessToken, baseUrl, secretKey };
+}
+
+async function monnifyRequest(path, token, baseUrl, body, method = 'POST') {
+  const response = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+      ...(body ? { 'Content-Type': 'application/json' } : {})
+    },
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.requestSuccessful) {
+    throw Object.assign(new Error(payload.responseMessage || 'Monnify request failed.'), { status: 502 });
+  }
+  return payload.responseBody;
+}
+
+async function verifyMonnifyPayment(reference) {
+  const auth = await monnifyAccessToken();
+  const query = new URLSearchParams({ paymentReference: reference });
+  return monnifyRequest(
+    `/api/v2/merchant/transactions/query?${query.toString()}`,
+    auth.token, auth.baseUrl, null, 'GET'
+  );
 }
 
 function makeReference(prefix) {
@@ -141,16 +189,18 @@ export default function paymentRouter(pool) {
       const amount = Number(req.body?.amount);
 
       if (!emailPattern.test(email) || email.length > 255) return res.status(400).json({ error: 'Enter a valid email address.' });
-      if (!['paystack', 'flutterwave'].includes(provider)) return res.status(400).json({ error: 'Choose Paystack or Flutterwave.' });
+      if (!PROVIDERS.has(provider)) return res.status(400).json({ error: 'Choose Paystack, Flutterwave or Monnify.' });
+      if (provider === 'monnify' && frequency !== 'once') return res.status(400).json({ error: 'Monthly contributions are not available through Monnify. Choose a card-based provider for monthly giving.' });
       if (!CURRENCIES.has(currency)) return res.status(400).json({ error: 'Choose NGN or USD.' });
       if (!['once', 'monthly'].includes(frequency)) return res.status(400).json({ error: 'Choose one-time or monthly.' });
       if (!PURPOSES.has(purpose)) return res.status(400).json({ error: 'Choose a valid contribution purpose.' });
       if (!validAmount(amount)) return res.status(400).json({ error: 'Enter a valid amount with no more than two decimal places.' });
 
-      const secret = provider === 'paystack' ? process.env.PAYSTACK_SECRET_KEY : process.env.FLUTTERWAVE_SECRET_KEY;
-      if (!secret) return res.status(503).json({ error: `${provider} is not configured on the server.` });
+      const secret = provider === 'paystack' ? process.env.PAYSTACK_SECRET_KEY :
+        provider === 'flutterwave' ? process.env.FLUTTERWAVE_SECRET_KEY : null;
+      if (provider !== 'monnify' && !secret) return res.status(503).json({ error: `${provider} is not configured on the server.` });
 
-      const reference = makeReference(provider === 'paystack' ? 'CLPS' : 'CLFW');
+      const reference = makeReference(provider === 'paystack' ? 'CLPS' : provider === 'flutterwave' ? 'CLFW' : 'CLMN');
       const inserted = await pool.query(
         `INSERT INTO donations(reference, donor_name, donor_email, amount, currency, provider, frequency, purpose, status)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,'initializing')
@@ -185,7 +235,7 @@ export default function paymentRouter(pool) {
           metadata: { donation_id: String(donationId), purpose, frequency }
         });
         checkoutUrl = initialized.data?.authorization_url;
-      } else {
+      } else if (provider === 'flutterwave') {
         if (frequency === 'monthly') {
           // Flutterwave recurring plans are card subscriptions. Do not offer bank transfer/USSD here.
           const plan = await providerRequest('https://api.flutterwave.com/v3/payment-plans', secret, {
@@ -202,7 +252,11 @@ export default function paymentRouter(pool) {
           amount,
           currency,
           redirect_url: process.env.FLUTTERWAVE_REDIRECT_URL || process.env.PAYSTACK_CALLBACK_URL,
-          payment_options: frequency === 'monthly' ? 'card' : 'card,banktransfer,ussd',
+          payment_options: frequency === 'monthly'
+            ? 'card'
+            : currency === 'NGN'
+              ? 'card,banktransfer,ussd,opay,nqr,enaira,account,internetbanking'
+              : 'card',
           customer: { email, name: name || 'Catholic Life supporter' },
           customizations: {
             title: 'Catholic Life contribution',
@@ -213,6 +267,28 @@ export default function paymentRouter(pool) {
           meta: { donation_id: String(donationId), purpose, frequency }
         });
         checkoutUrl = initialized.data?.link;
+      } else {
+        const auth = await monnifyAccessToken();
+        const methods = currency === 'NGN'
+          ? ['CARD', 'ACCOUNT_TRANSFER', 'USSD', 'PHONE_NUMBER', 'PAY_WITH_BANK']
+          : ['CARD'];
+        const initialized = await monnifyRequest(
+          '/api/v1/merchant/transactions/init-transaction',
+          auth.token,
+          auth.baseUrl,
+          {
+            amount,
+            customerEmail: email,
+            paymentReference: reference,
+            paymentDescription: `Catholic Life contribution: ${purpose.replaceAll('_', ' ')}`,
+            currencyCode: currency,
+            contractCode: process.env.MONNIFY_CONTRACT_CODE,
+            redirectUrl: process.env.MONNIFY_REDIRECT_URL || process.env.FLUTTERWAVE_REDIRECT_URL,
+            paymentMethods: methods,
+            metadata: { donorName: name, purpose, frequency, donationId: String(donationId) }
+          }
+        );
+        checkoutUrl = initialized.checkoutUrl;
       }
 
       if (!checkoutUrl || !/^https:\/\//i.test(checkoutUrl)) {
@@ -239,10 +315,31 @@ export default function paymentRouter(pool) {
   });
 
   router.get('/callback', async (req, res) => {
-    const reference = String(req.query.reference || req.query.tx_ref || '')
+    const reference = String(req.query.reference || req.query.tx_ref || req.query.paymentReference || '')
       .replace(/[^a-zA-Z0-9._=-]/g, '').slice(0, 100);
     const transactionId = String(req.query.transaction_id || '').replace(/[^0-9]/g, '').slice(0, 30);
-    const providerStatus = String(req.query.status || '').toLowerCase();
+    const providerStatus = String(req.query.status || req.query.paymentStatus || '').toLowerCase();
+
+    if (reference.startsWith('CLMN-')) {
+      try {
+        const found = await pool.query(
+          `SELECT * FROM donations WHERE reference=$1 AND provider='monnify'`,
+          [reference]
+        );
+        const donation = found.rows[0];
+        if (donation && donation.status !== 'cancelled') {
+          const tx = await verifyMonnifyPayment(reference);
+          if (tx?.paymentStatus === 'PAID' &&
+              tx.paymentReference === reference &&
+              String(tx.currencyCode).toUpperCase() === donation.currency &&
+              Math.abs(Number(tx.amountPaid) - Number(donation.amount)) < 0.01) {
+            await markSuccessful(pool, donation, tx.transactionReference);
+          }
+        }
+      } catch (error) {
+        console.error('Monnify callback verification failed:', error.message);
+      }
+    }
 
     if (reference && transactionId && providerStatus === 'successful') {
       try {
@@ -280,7 +377,7 @@ export default function paymentRouter(pool) {
   router.get('/verify/:reference', readLimiter, paymentEnabled, async (req, res) => {
     try {
       const reference = String(req.params.reference || '');
-      if (!/^(CLPS|CLFW)-[A-Za-z0-9-]{10,90}$/.test(reference)) {
+      if (!/^(CLPS|CLFW|CLMN)-[A-Za-z0-9-]{10,90}$/.test(reference)) {
         return res.status(400).json({ error: 'Invalid contribution reference.' });
       }
       const found = await pool.query('SELECT * FROM donations WHERE reference=$1', [reference]);
@@ -298,6 +395,15 @@ export default function paymentRouter(pool) {
             paymentMatches(donation, tx.currency, Number(tx.amount) / 100)) {
           await markSuccessful(pool, donation, tx.id);
         } else if (tx?.status === 'failed') {
+          await pool.query(`UPDATE donations SET status='failed', updated_at=NOW() WHERE id=$1 AND status='pending'`, [donation.id]);
+        }
+      } else if (donation.provider === 'monnify') {
+        const tx = await verifyMonnifyPayment(reference);
+        if (tx?.paymentStatus === 'PAID' && tx.paymentReference === reference &&
+            String(tx.currencyCode).toUpperCase() === donation.currency &&
+            Math.abs(Number(tx.amountPaid) - Number(donation.amount)) < 0.01) {
+          await markSuccessful(pool, donation, tx.transactionReference);
+        } else if (['FAILED', 'EXPIRED', 'REVERSED'].includes(tx?.paymentStatus)) {
           await pool.query(`UPDATE donations SET status='failed', updated_at=NOW() WHERE id=$1 AND status='pending'`, [donation.id]);
         }
       } else if (donation.provider_transaction_id) {
@@ -509,6 +615,39 @@ export default function paymentRouter(pool) {
       return res.sendStatus(200);
     } catch (error) {
       console.error('Flutterwave webhook processing failed:', error.message);
+      return res.sendStatus(500);
+    }
+  });
+
+
+  router.post('/webhooks/monnify', async (req, res) => {
+    try {
+      const secret = process.env.MONNIFY_SECRET_KEY;
+      const signature = req.get('monnify-signature');
+      if (!secret || !signature || !req.rawBody) return res.sendStatus(401);
+      const expected = crypto.createHmac('sha512', secret).update(req.rawBody).digest('hex');
+      if (!safeEqual(signature.toLowerCase(), expected.toLowerCase())) return res.sendStatus(401);
+
+      const event = req.body?.eventData || {};
+      if (req.body?.eventType === 'SUCCESSFUL_TRANSACTION' && event.paymentReference) {
+        const found = await pool.query(
+          `SELECT * FROM donations WHERE reference=$1 AND provider='monnify'`,
+          [String(event.paymentReference)]
+        );
+        const donation = found.rows[0];
+        if (donation && donation.status !== 'cancelled') {
+          const tx = await verifyMonnifyPayment(donation.reference);
+          if (tx?.paymentStatus === 'PAID' &&
+              tx.paymentReference === donation.reference &&
+              String(tx.currencyCode).toUpperCase() === donation.currency &&
+              Math.abs(Number(tx.amountPaid) - Number(donation.amount)) < 0.01) {
+            await markSuccessful(pool, donation, tx.transactionReference);
+          }
+        }
+      }
+      return res.sendStatus(200);
+    } catch (error) {
+      console.error('Monnify webhook processing failed:', error.message);
       return res.sendStatus(500);
     }
   });

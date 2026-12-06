@@ -1,9 +1,10 @@
 import express from 'express';
 import crypto from 'node:crypto';
+import rateLimit from 'express-rate-limit';
 
-const router = express.Router();
 const CURRENCIES = new Set(['NGN', 'USD']);
 const PURPOSES = new Set(['operations', 'programmes', 'charitable_assistance']);
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -12,40 +13,124 @@ function safeEqual(a, b) {
   return left.length === right.length && crypto.timingSafeEqual(left, right);
 }
 
-function paymentEnabled(req, res, next) {
+function paymentEnabled(_req, res, next) {
   if (process.env.PAYMENTS_ENABLED !== 'true') {
-    return res.status(503).json({ error: 'Online contributions are not enabled yet. Please try again later.' });
+    return res.status(503).json({ error: 'Online contributions are not enabled yet.' });
   }
   next();
 }
 
 async function providerRequest(url, secret, body, method = 'POST') {
-  const response = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json'
-    },
-    ...(body ? { body: JSON.stringify(body) } : {})
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.status === false || payload.status === 'error') {
-    const error = new Error(payload.message || 'The payment provider could not process the request.');
-    error.status = 502;
+  if (!secret) throw Object.assign(new Error('Payment provider is not configured.'), { status: 503 });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch(url, {
+      method,
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        Accept: 'application/json',
+        ...(body ? { 'Content-Type': 'application/json' } : {})
+      },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.status === false || payload.status === 'error') {
+      throw Object.assign(new Error(payload.message || 'Payment provider request failed.'), { status: 502 });
+    }
+    return payload;
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw Object.assign(new Error('Payment provider timed out. Please check the contribution status before trying again.'), { status: 504 });
+    }
     throw error;
+  } finally {
+    clearTimeout(timeout);
   }
-  return payload;
 }
 
 function makeReference(prefix) {
-  return `${prefix}-${Date.now()}-${crypto.randomBytes(8).toString('hex')}`;
+  return `${prefix}-${Date.now()}-${crypto.randomBytes(10).toString('hex')}`;
+}
+
+function validAmount(value) {
+  return Number.isFinite(value) && value >= 1 && value <= 10000000 &&
+    Math.round(value * 100) === value * 100;
+}
+
+function paymentMatches(donation, currency, majorAmount) {
+  // Provider fees/rounding must never be silently treated as part of the donation.
+  return String(currency).toUpperCase() === donation.currency &&
+    Math.abs(Number(majorAmount) - Number(donation.amount)) < 0.01;
+}
+
+async function saveFlutterwaveSubscription(pool, donation, transactionId) {
+  if (donation.frequency !== 'monthly' || !donation.provider_plan_id) return;
+
+  const secret = process.env.FLUTTERWAVE_SECRET_KEY;
+  const params = new URLSearchParams({
+    email: donation.donor_email,
+    transaction_id: String(transactionId),
+    plan: String(donation.provider_plan_id),
+    status: 'active'
+  });
+
+  try {
+    const result = await providerRequest(
+      `https://api.flutterwave.com/v3/subscriptions?${params.toString()}`,
+      secret,
+      null,
+      'GET'
+    );
+
+    const subscription = (Array.isArray(result.data) ? result.data : []).find(item =>
+      String(item.customer?.customer_email || '').toLowerCase() === donation.donor_email.toLowerCase() &&
+      String(item.plan) === String(donation.provider_plan_id) &&
+      String(item.status).toLowerCase() === 'active'
+    );
+
+    if (subscription?.id) {
+      await pool.query(
+        `UPDATE donations SET provider_subscription_id=$2, updated_at=NOW() WHERE id=$1`,
+        [donation.id, String(subscription.id)]
+      );
+    }
+  } catch (error) {
+    // Payment success must not be rolled back because subscription lookup is temporarily unavailable.
+    console.error('Flutterwave subscription lookup failed:', error.message);
+  }
+}
+
+async function markSuccessful(pool, donation, transactionId) {
+  await pool.query(
+    `UPDATE donations
+       SET status='successful',
+           provider_transaction_id=COALESCE($2, provider_transaction_id),
+           updated_at=NOW()
+     WHERE id=$1 AND status <> 'cancelled'`,
+    [donation.id, transactionId ? String(transactionId) : null]
+  );
 }
 
 export default function paymentRouter(pool) {
-  const limiter = express.Router();
+  const router = express.Router();
+  const writeLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 8,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: 'Too many payment requests. Please wait and try again.' }
+  });
+  const readLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 20,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false
+  });
 
-  limiter.post('/initialize', paymentEnabled, async (req, res) => {
+  router.post('/initialize', writeLimiter, paymentEnabled, async (req, res) => {
+    let donationId;
     try {
       const email = String(req.body?.email || '').trim().toLowerCase();
       const name = String(req.body?.name || '').trim().slice(0, 120);
@@ -55,22 +140,25 @@ export default function paymentRouter(pool) {
       const purpose = String(req.body?.purpose || 'operations');
       const amount = Number(req.body?.amount);
 
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 255) return res.status(400).json({ error: 'Enter a valid email address.' });
-      if (!['paystack', 'flutterwave'].includes(provider)) return res.status(400).json({ error: 'Choose a supported payment provider.' });
+      if (!emailPattern.test(email) || email.length > 255) return res.status(400).json({ error: 'Enter a valid email address.' });
+      if (!['paystack', 'flutterwave'].includes(provider)) return res.status(400).json({ error: 'Choose Paystack or Flutterwave.' });
       if (!CURRENCIES.has(currency)) return res.status(400).json({ error: 'Choose NGN or USD.' });
-      if (!['once', 'monthly'].includes(frequency)) return res.status(400).json({ error: 'Choose one-time or monthly giving.' });
+      if (!['once', 'monthly'].includes(frequency)) return res.status(400).json({ error: 'Choose one-time or monthly.' });
       if (!PURPOSES.has(purpose)) return res.status(400).json({ error: 'Choose a valid contribution purpose.' });
-      if (!Number.isFinite(amount) || amount < 1 || amount > 10000000 || Math.round(amount * 100) !== amount * 100) return res.status(400).json({ error: 'Enter a valid contribution amount.' });
+      if (!validAmount(amount)) return res.status(400).json({ error: 'Enter a valid amount with no more than two decimal places.' });
 
       const secret = provider === 'paystack' ? process.env.PAYSTACK_SECRET_KEY : process.env.FLUTTERWAVE_SECRET_KEY;
       if (!secret) return res.status(503).json({ error: `${provider} is not configured on the server.` });
+
       const reference = makeReference(provider === 'paystack' ? 'CLPS' : 'CLFW');
-      const insert = await pool.query(
+      const inserted = await pool.query(
         `INSERT INTO donations(reference, donor_name, donor_email, amount, currency, provider, frequency, purpose, status)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'initializing') RETURNING id, reference`,
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,'initializing')
+         RETURNING id`,
         [reference, name || null, email, amount, currency, provider, frequency, purpose]
       );
-      const donationId = insert.rows[0].id;
+      donationId = inserted.rows[0].id;
+
       let checkoutUrl;
       let providerPlanId = null;
 
@@ -78,14 +166,14 @@ export default function paymentRouter(pool) {
         let planCode;
         if (frequency === 'monthly') {
           const plan = await providerRequest('https://api.paystack.co/plan', secret, {
-            name: `Catholic Life monthly contribution ${currency} ${amount}`,
+            name: `Catholic Life monthly ${currency} ${amount} ${reference.slice(-8)}`,
             interval: 'monthly',
             amount: Math.round(amount * 100),
             currency
           });
           planCode = plan.data?.plan_code;
-          if (!planCode) throw new Error('Paystack did not return a monthly plan code.');
-          providerPlanId = planCode;
+          if (!planCode) throw new Error('Paystack did not return a plan code.');
+          providerPlanId = String(planCode);
         }
         const initialized = await providerRequest('https://api.paystack.co/transaction/initialize', secret, {
           email,
@@ -94,98 +182,166 @@ export default function paymentRouter(pool) {
           reference,
           callback_url: process.env.PAYSTACK_CALLBACK_URL || undefined,
           ...(planCode ? { plan: planCode } : {}),
-          metadata: { donation_id: String(donationId), purpose, frequency, donor_name: name }
+          metadata: { donation_id: String(donationId), purpose, frequency }
         });
         checkoutUrl = initialized.data?.authorization_url;
       } else {
         if (frequency === 'monthly') {
+          // Flutterwave recurring plans are card subscriptions. Do not offer bank transfer/USSD here.
           const plan = await providerRequest('https://api.flutterwave.com/v3/payment-plans', secret, {
+            name: `Catholic Life monthly ${currency} ${amount} ${reference.slice(-8)}`,
             amount,
-            name: `Catholic Life monthly contribution ${currency} ${amount}`,
-            interval: 'monthly',
-            currency
+            currency,
+            interval: 'monthly'
           });
-          providerPlanId = plan.data?.id;
-          if (!providerPlanId) throw new Error('Flutterwave did not return a monthly plan ID.');
+          providerPlanId = plan.data?.id ? String(plan.data.id) : null;
+          if (!providerPlanId) throw new Error('Flutterwave did not return a payment plan ID.');
         }
         const initialized = await providerRequest('https://api.flutterwave.com/v3/payments', secret, {
           tx_ref: reference,
           amount,
           currency,
           redirect_url: process.env.FLUTTERWAVE_REDIRECT_URL || process.env.PAYSTACK_CALLBACK_URL,
-          payment_options: 'card,banktransfer,ussd',
+          payment_options: frequency === 'monthly' ? 'card' : 'card,banktransfer,ussd',
           customer: { email, name: name || 'Catholic Life supporter' },
           customizations: {
             title: 'Catholic Life contribution',
             description: purpose.replaceAll('_', ' '),
             logo: process.env.CATHOLIC_LIFE_LOGO_URL || undefined
           },
-          ...(providerPlanId ? { payment_plan: providerPlanId } : {}),
-          meta: { donation_id: donationId, purpose, frequency }
+          ...(providerPlanId ? { payment_plan: Number(providerPlanId) } : {}),
+          meta: { donation_id: String(donationId), purpose, frequency }
         });
         checkoutUrl = initialized.data?.link;
       }
 
-      if (!checkoutUrl) throw new Error('The payment provider did not return a checkout link.');
+      if (!checkoutUrl || !/^https:\/\//i.test(checkoutUrl)) {
+        throw new Error('The payment provider did not return a valid secure checkout link.');
+      }
+
       await pool.query(
         `UPDATE donations SET status='pending', provider_plan_id=$2, updated_at=NOW() WHERE id=$1`,
-        [donationId, providerPlanId ? String(providerPlanId) : null]
+        [donationId, providerPlanId]
       );
       res.status(201).json({ reference, checkout_url: checkoutUrl, provider, frequency, amount, currency });
     } catch (error) {
+      if (donationId) {
+        await pool.query(
+          `UPDATE donations SET status='failed', updated_at=NOW() WHERE id=$1 AND status='initializing'`,
+          [donationId]
+        ).catch(() => {});
+      }
       console.error('Donation initialization failed:', error.message);
-      res.status(error.status || 500).json({ error: error.status ? error.message : 'Could not start the contribution. Please try again.' });
+      res.status(error.status || 502).json({
+        error: error.status ? error.message : 'Could not start the contribution. Please try again.'
+      });
     }
   });
 
-  router.get('/callback', (req, res) => {
-    const reference = String(req.query.reference || req.query.tx_ref || '').replace(/[<>"'&]/g, '');
-    res.type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Catholic Life contribution</title></head><body style="font-family:Arial,sans-serif;padding:32px;max-width:560px;margin:auto;color:#28151D"><h2>Thank you for supporting Catholic Life</h2><p>Your payment provider has returned you to Catholic Life. Payment confirmation may take a short time.</p><p>Contribution reference: <strong>${reference || 'Not supplied'}</strong></p><p>Return to the Catholic Life app and use Check payment status. Do not make another payment while this one is being confirmed.</p></body></html>`);
+  router.get('/callback', async (req, res) => {
+    const reference = String(req.query.reference || req.query.tx_ref || '')
+      .replace(/[^a-zA-Z0-9._=-]/g, '').slice(0, 100);
+    const transactionId = String(req.query.transaction_id || '').replace(/[^0-9]/g, '').slice(0, 30);
+    const providerStatus = String(req.query.status || '').toLowerCase();
+
+    if (reference && transactionId && providerStatus === 'successful') {
+      try {
+        const found = await pool.query(
+          `SELECT * FROM donations WHERE reference=$1 AND provider='flutterwave'`,
+          [reference]
+        );
+        const donation = found.rows[0];
+
+        if (donation && donation.status !== 'cancelled') {
+          const verified = await providerRequest(
+            `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(transactionId)}/verify`,
+            process.env.FLUTTERWAVE_SECRET_KEY,
+            null,
+            'GET'
+          );
+          const tx = verified.data;
+
+          if (tx?.status === 'successful' &&
+              String(tx.id) === transactionId &&
+              tx.tx_ref === reference &&
+              paymentMatches(donation, tx.currency, Number(tx.amount))) {
+            await markSuccessful(pool, donation, tx.id);
+            await saveFlutterwaveSubscription(pool, donation, tx.id);
+          }
+        }
+      } catch (error) {
+        console.error('Flutterwave callback verification failed:', error.message);
+      }
+    }
+
+    res.type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Catholic Life contribution</title></head><body style="font-family:Arial,sans-serif;padding:32px;max-width:560px;margin:auto;color:#28151D"><h2>Payment return received</h2><p>Your payment has been checked where provider details were available. Return to the Catholic Life app and select Check payment status.</p><p>Reference: <strong>${reference || 'Not supplied'}</strong></p><p>Do not make another payment while this one is being confirmed.</p></body></html>`);
   });
 
-  limiter.get('/verify/:reference', async (req, res) => {
+  router.get('/verify/:reference', readLimiter, paymentEnabled, async (req, res) => {
     try {
       const reference = String(req.params.reference || '');
-      const result = await pool.query('SELECT * FROM donations WHERE reference=$1', [reference]);
-      const donation = result.rows[0];
+      if (!/^(CLPS|CLFW)-[A-Za-z0-9-]{10,90}$/.test(reference)) {
+        return res.status(400).json({ error: 'Invalid contribution reference.' });
+      }
+      const found = await pool.query('SELECT * FROM donations WHERE reference=$1', [reference]);
+      const donation = found.rows[0];
       if (!donation) return res.status(404).json({ error: 'Contribution reference not found.' });
-      let verified;
+      if (donation.status === 'cancelled') return res.json({ reference, status: 'cancelled' });
+
       if (donation.provider === 'paystack') {
-        verified = await providerRequest(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, process.env.PAYSTACK_SECRET_KEY, null, 'GET');
-        const data = verified.data;
-        if (data?.status === 'success' && data.currency === donation.currency && Number(data.amount) >= Math.round(Number(donation.amount) * 100)) {
-          await pool.query("UPDATE donations SET status='successful', provider_transaction_id=$2, updated_at=NOW() WHERE id=$1", [donation.id, String(data.id)]);
+        const verified = await providerRequest(
+          `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+          process.env.PAYSTACK_SECRET_KEY, null, 'GET'
+        );
+        const tx = verified.data;
+        if (tx?.status === 'success' && tx.reference === reference &&
+            paymentMatches(donation, tx.currency, Number(tx.amount) / 100)) {
+          await markSuccessful(pool, donation, tx.id);
+        } else if (tx?.status === 'failed') {
+          await pool.query(`UPDATE donations SET status='failed', updated_at=NOW() WHERE id=$1 AND status='pending'`, [donation.id]);
         }
-      } else {
-        const lookup = await pool.query('SELECT provider_transaction_id FROM donations WHERE id=$1', [donation.id]);
-        const transactionId = lookup.rows[0]?.provider_transaction_id;
-        if (!transactionId) return res.json({ reference, status: donation.status });
-        verified = await providerRequest(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(transactionId)}/verify`, process.env.FLUTTERWAVE_SECRET_KEY, null, 'GET');
-        const data = verified.data;
-        if (data?.status === 'successful' && data.currency === donation.currency && Number(data.amount) >= Number(donation.amount)) {
-          await pool.query("UPDATE donations SET status='successful', updated_at=NOW() WHERE id=$1", [donation.id]);
+      } else if (donation.provider_transaction_id) {
+        const verified = await providerRequest(
+          `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(donation.provider_transaction_id)}/verify`,
+          process.env.FLUTTERWAVE_SECRET_KEY, null, 'GET'
+        );
+        const tx = verified.data;
+        if (tx?.status === 'successful' && tx.tx_ref === reference &&
+            paymentMatches(donation, tx.currency, Number(tx.amount))) {
+          await markSuccessful(pool, donation, tx.id);
+        } else if (tx?.status === 'failed') {
+          await pool.query(`UPDATE donations SET status='failed', updated_at=NOW() WHERE id=$1 AND status='pending'`, [donation.id]);
         }
       }
-      const latest = await pool.query('SELECT reference,status,amount,currency,frequency,provider FROM donations WHERE id=$1', [donation.id]);
+      const latest = await pool.query(
+        'SELECT reference,status,amount,currency,frequency,provider FROM donations WHERE id=$1',
+        [donation.id]
+      );
       res.json(latest.rows[0]);
     } catch (error) {
       console.error('Donation verification failed:', error.message);
-      res.status(502).json({ error: 'Could not verify this contribution yet.' });
+      res.status(502).json({ error: 'Could not verify this contribution yet. Try again shortly.' });
     }
   });
 
-  limiter.post('/cancel', async (req, res) => {
+  router.post('/cancel', writeLimiter, paymentEnabled, async (req, res) => {
     try {
       const reference = String(req.body?.reference || '').trim();
       const email = String(req.body?.email || '').trim().toLowerCase();
-      if (!reference || !email) return res.status(400).json({ error: 'Enter the contribution reference and donor email.' });
-      const result = await pool.query('SELECT * FROM donations WHERE reference=$1 AND donor_email=$2 AND frequency=\'monthly\'', [reference, email]);
+      if (!reference || !emailPattern.test(email)) {
+        return res.status(400).json({ error: 'Enter the contribution reference and valid donor email.' });
+      }
+      const result = await pool.query(
+        `SELECT * FROM donations WHERE reference=$1 AND donor_email=$2 AND frequency='monthly'`,
+        [reference, email]
+      );
       const donation = result.rows[0];
       if (!donation) return res.status(404).json({ error: 'No monthly contribution matches those details.' });
       if (donation.status === 'cancelled') return res.json({ message: 'This monthly contribution is already cancelled.' });
+
       if (donation.provider === 'paystack') {
         if (!donation.provider_subscription_code || !donation.provider_email_token) {
-          return res.status(409).json({ error: 'The provider has not confirmed the subscription yet. Please retry after the first successful monthly payment.' });
+          return res.status(409).json({ error: 'The provider has not confirmed this subscription yet. Try again after confirmation.' });
         }
         await providerRequest('https://api.paystack.co/subscription/disable', process.env.PAYSTACK_SECRET_KEY, {
           code: donation.provider_subscription_code,
@@ -193,46 +349,123 @@ export default function paymentRouter(pool) {
         });
       } else {
         if (!donation.provider_subscription_id) {
-          return res.status(409).json({ error: 'The provider has not confirmed the subscription yet. Please retry after the first successful monthly payment.' });
+          return res.status(409).json({ error: 'The provider has not confirmed this subscription yet. Try again after confirmation.' });
         }
-        await providerRequest(`https://api.flutterwave.com/v3/subscriptions/${encodeURIComponent(donation.provider_subscription_id)}/cancel`, process.env.FLUTTERWAVE_SECRET_KEY, null, 'PUT');
+        await providerRequest(
+          `https://api.flutterwave.com/v3/subscriptions/${encodeURIComponent(donation.provider_subscription_id)}/cancel`,
+          process.env.FLUTTERWAVE_SECRET_KEY, null, 'PUT'
+        );
       }
-      await pool.query("UPDATE donations SET status='cancelled', updated_at=NOW() WHERE id=$1", [donation.id]);
-      res.json({ message: 'Your monthly contribution cancellation request was sent to the payment provider.' });
+      // Do not mark cancelled until provider accepts the cancellation request.
+      await pool.query(`UPDATE donations SET status='cancelled', updated_at=NOW() WHERE id=$1`, [donation.id]);
+      res.json({ message: 'The cancellation request was accepted by the payment provider.' });
     } catch (error) {
       console.error('Donation cancellation failed:', error.message);
-      res.status(502).json({ error: 'Could not cancel the monthly contribution. Please contact support.' });
+      res.status(error.status || 502).json({ error: 'Could not cancel the monthly contribution. Please contact support.' });
     }
   });
-
 
   router.post('/webhooks/paystack', async (req, res) => {
     try {
       const secret = process.env.PAYSTACK_SECRET_KEY;
-      const signature = req.get('x-paystack-signature');
-      const digest = secret ? crypto.createHmac('sha512', secret).update(req.rawBody || Buffer.from(JSON.stringify(req.body))).digest('hex') : '';
-      if (!safeEqual(signature, digest)) return res.status(401).end();
+      const webhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
+      const rawBody = req.rawBody;
+      if (!rawBody) return res.sendStatus(400);
+
+      let validSignature = false;
+      const modernHeader = req.get('paystack-signature');
+
+      if (modernHeader && webhookSecret) {
+        const parts = modernHeader.split(',');
+        const timestampPart = parts.find(part => part.trim().startsWith('t='));
+        const timestamp = timestampPart?.trim().slice(2);
+        const timestampNumber = Number(timestamp);
+        const now = Math.floor(Date.now() / 1000);
+
+        if (timestamp && Number.isFinite(timestampNumber) &&
+            Math.abs(now - timestampNumber) <= 300) {
+          const expected = crypto.createHmac('sha512', webhookSecret)
+            .update(`${timestamp}.`)
+            .update(rawBody)
+            .digest('hex');
+
+          const signatures = parts
+            .filter(part => part.trim().startsWith('v1='))
+            .map(part => part.trim().slice(3))
+            .map(value => value.includes(':') ? value.slice(value.indexOf(':') + 1) : value);
+
+          validSignature = signatures.some(signature =>
+            /^[0-9a-f]{128}$/i.test(signature) &&
+            safeEqual(signature.toLowerCase(), expected)
+          );
+        }
+      }
+
+      // Backward compatibility while Paystack still sends the legacy header.
+      if (!validSignature) {
+        const legacySignature = req.get('x-paystack-signature');
+        if (legacySignature && secret) {
+          const expected = crypto.createHmac('sha512', secret)
+            .update(rawBody)
+            .digest('hex');
+          validSignature = /^[0-9a-f]{128}$/i.test(legacySignature) &&
+            safeEqual(legacySignature.toLowerCase(), expected);
+        }
+      }
+
+      if (!validSignature) return res.sendStatus(401);
+
       const { event, data } = req.body || {};
       if (event === 'charge.success' && data?.reference) {
-        await pool.query(
-          `UPDATE donations SET status='successful', provider_transaction_id=$2, updated_at=NOW() WHERE reference=$1 AND provider='paystack' AND currency=$3 AND amount <= $4`,
-          [String(data.reference), String(data.id || ''), String(data.currency || ''), Number(data.amount || 0) / 100]
+        const found = await pool.query(
+          `SELECT * FROM donations WHERE reference=$1 AND provider='paystack'`,
+          [String(data.reference)]
         );
+        const donation = found.rows[0];
+        if (donation && paymentMatches(donation, data.currency, Number(data.amount) / 100)) {
+          // Re-verify with Paystack before recording success.
+          const verified = await providerRequest(
+            `https://api.paystack.co/transaction/verify/${encodeURIComponent(donation.reference)}`,
+            secret, null, 'GET'
+          );
+          const tx = verified.data;
+          if (tx?.status === 'success' && tx.reference === donation.reference &&
+              paymentMatches(donation, tx.currency, Number(tx.amount) / 100)) {
+            await markSuccessful(pool, donation, tx.id);
+          }
+        }
       }
+
       if (event === 'subscription.create' && data?.subscription_code) {
+        const email = String(data.customer?.email || '').toLowerCase();
+        const planCode = String(data.plan?.plan_code || data.plan?.id || '');
+        // Bind only one unbound matching record. Never bulk-update every donation for this email/plan.
         await pool.query(
-          `UPDATE donations SET provider_subscription_code=$2, provider_email_token=$3, updated_at=NOW()
-           WHERE provider='paystack' AND frequency='monthly' AND donor_email=$1 AND provider_plan_id=$4`,
-          [String(data.customer?.email || '').toLowerCase(), String(data.subscription_code), String(data.email_token || ''), String(data.plan?.plan_code || data.plan?.id || '')]
+          `UPDATE donations SET provider_subscription_code=$1, provider_email_token=$2, updated_at=NOW()
+           WHERE id=(
+             SELECT id FROM donations
+             WHERE provider='paystack' AND frequency='monthly' AND donor_email=$3
+               AND provider_plan_id=$4 AND provider_subscription_code IS NULL
+             ORDER BY created_at DESC LIMIT 1
+           )`,
+          [String(data.subscription_code), String(data.email_token || ''), email, planCode]
         );
       }
+
       if (event === 'subscription.disable' || event === 'subscription.not_renew') {
         const code = String(data?.subscription_code || '');
-        if (code) await pool.query("UPDATE donations SET status='cancelled', updated_at=NOW() WHERE provider='paystack' AND provider_subscription_code=$1", [code]);
+        if (code) await pool.query(
+          `UPDATE donations SET status='cancelled', updated_at=NOW()
+           WHERE provider='paystack' AND provider_subscription_code=$1`, [code]
+        );
       }
+
       if (event === 'invoice.payment_failed') {
         const code = String(data?.subscription?.subscription_code || data?.subscription_code || '');
-        if (code) await pool.query("UPDATE donations SET status='failed', updated_at=NOW() WHERE provider='paystack' AND provider_subscription_code=$1", [code]);
+        if (code) await pool.query(
+          `UPDATE donations SET status='failed', updated_at=NOW()
+           WHERE provider='paystack' AND provider_subscription_code=$1`, [code]
+        );
       }
       return res.sendStatus(200);
     } catch (error) {
@@ -244,37 +477,34 @@ export default function paymentRouter(pool) {
   router.post('/webhooks/flutterwave', async (req, res) => {
     try {
       const secretHash = process.env.FLUTTERWAVE_SECRET_HASH;
-      if (!secretHash || !safeEqual(req.get('verif-hash'), secretHash)) return res.status(401).end();
+      if (!secretHash || !safeEqual(req.get('verif-hash'), secretHash)) return res.sendStatus(401);
       const data = req.body?.data || {};
+
       if (req.body?.event === 'charge.completed' && data.id && data.tx_ref) {
-        const verified = await providerRequest(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(data.id)}/verify`, process.env.FLUTTERWAVE_SECRET_KEY, null, 'GET');
+        const verified = await providerRequest(
+          `https://api.flutterwave.com/v3/transactions/${encodeURIComponent(data.id)}/verify`,
+          process.env.FLUTTERWAVE_SECRET_KEY, null, 'GET'
+        );
         const tx = verified.data;
-        if (tx?.status === 'successful' && tx.tx_ref === data.tx_ref) {
-          let subscriptionId = tx.subscription_id ? String(tx.subscription_id) : null;
-          const donationResult = await pool.query(
-            `SELECT id, frequency, provider_plan_id, donor_email FROM donations WHERE reference=$1 AND provider='flutterwave' AND currency=$2 AND amount <= $3`,
-            [String(tx.tx_ref), String(tx.currency), Number(tx.amount)]
+        if (tx?.status === 'successful' && tx.tx_ref === String(data.tx_ref)) {
+          const found = await pool.query(
+            `SELECT * FROM donations WHERE reference=$1 AND provider='flutterwave'`,
+            [String(tx.tx_ref)]
           );
-          const donation = donationResult.rows[0];
-          if (donation?.frequency === 'monthly' && !subscriptionId && donation.provider_plan_id) {
-            try {
-              const subscriptions = await providerRequest(`https://api.flutterwave.com/v3/subscriptions?email=${encodeURIComponent(donation.donor_email)}`, process.env.FLUTTERWAVE_SECRET_KEY, null, 'GET');
-              const match = (subscriptions.data || []).find(item => String(item.plan) === String(donation.provider_plan_id) && String(item.status).toLowerCase() === 'active');
-              if (match?.id) subscriptionId = String(match.id);
-            } catch (lookupError) {
-              console.error('Flutterwave subscription lookup deferred:', lookupError.message);
-            }
+          const donation = found.rows[0];
+          if (donation && paymentMatches(donation, tx.currency, Number(tx.amount))) {
+            await markSuccessful(pool, donation, tx.id);
+            await saveFlutterwaveSubscription(pool, donation, tx.id);
           }
-          await pool.query(
-            `UPDATE donations SET status='successful', provider_transaction_id=$2,
-             provider_subscription_id=COALESCE($3, provider_subscription_id), updated_at=NOW()
-             WHERE reference=$1 AND provider='flutterwave' AND currency=$4 AND amount <= $5`,
-            [String(tx.tx_ref), String(tx.id), subscriptionId, String(tx.currency), Number(tx.amount)]
-          );
         }
       }
+
       if (req.body?.event === 'subscription.cancelled' && data.id) {
-        await pool.query("UPDATE donations SET status='cancelled', updated_at=NOW() WHERE provider='flutterwave' AND provider_subscription_id=$1", [String(data.id)]);
+        await pool.query(
+          `UPDATE donations SET status='cancelled', updated_at=NOW()
+           WHERE provider='flutterwave' AND provider_subscription_id=$1`,
+          [String(data.id)]
+        );
       }
       return res.sendStatus(200);
     } catch (error) {
@@ -283,6 +513,5 @@ export default function paymentRouter(pool) {
     }
   });
 
-  router.use(limiter);
   return router;
 }

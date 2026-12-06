@@ -1,0 +1,12 @@
+Catholic Life login/profile update
+
+- Public app browsing remains available without signing in.
+- Added a dedicated phone OTP login screen at /login.
+- Added a pale Pope-and-basilica background image with a subtle overlay.
+- Profile now sends signed-out users to the login screen.
+- Sign-out returns the user to the login screen.
+- Profile loading no longer deletes a saved token when the API is temporarily unreachable. It only clears the token after an HTTP 401 response.
+- Added a retry state for profile service errors.
+
+Production requirement:
+The existing API client defaults to http://localhost:4000. Before OTP login can work on real devices, deploy the Express server with its PostgreSQL database, JWT_SECRET and SMS provider configured, then set EXPO_PUBLIC_API_URL to the public HTTPS API base URL in the mobile app build environment. The UI is implemented, but the backend is not deployed by this source update.

@@ -1,0 +1,72 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+example
+
+# generated native folders
+/ios
+/android
+
+# Private environment files
+**/.env
+!**/.env.example
+
+# Dependencies and generated files
+**/node_modules/
+.expo/
+dist/
+build/
+
+# Local backups
+.catholic-life-backup-*
+CatholicLife-full-backup-*
+payment-backup-*
+
+# Local source archive
+CatholicLife-Payment-Source.zip
+
+# Development backups and previous versions
+*.backup
+*.backup.*
+*.before-*
+*.community-backup
+*.community-backup.*
+*.before-repair
+payment-backup-*/
+.catholic-life-backup-*/
+CatholicLife-full-backup-*/

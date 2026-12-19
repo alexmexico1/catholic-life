@@ -37,9 +37,19 @@ app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
     if (!origin) return callback(null, true);
-    const allowed = (process.env.APP_ORIGIN || '').split(',').map(value => value.trim()).filter(Boolean);
-    const localDevelopment = process.env.NODE_ENV !== 'production' && /^(https?:\/\/localhost(:\d+)?|https?:\/\/127\.0\.0\.1(:\d+)?)$/.test(origin);
-    if (localDevelopment || allowed.includes(origin)) return callback(null, true);
+
+    const allowed = (process.env.APP_ORIGIN || '')
+      .split(',')
+      .map(value => value.trim())
+      .filter(Boolean);
+
+    const localDevelopment =
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+
+    if (localDevelopment || allowed.includes(origin)) {
+      return callback(null, true);
+    }
+
     return callback(new Error('Origin is not allowed by CORS.'));
   }
 }));
@@ -50,6 +60,19 @@ const otpLimiter = rateLimit({
   limit: 5,
   standardHeaders: 'draft-7',
   legacyHeaders: false
+});
+
+// Separate protection for password login.
+// Successful logins do not consume the failed-attempt allowance.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  message: {
+    error: 'Too many unsuccessful login attempts. Please wait 15 minutes before trying again.'
+  }
 });
 
 const hash = value =>
@@ -208,7 +231,7 @@ app.post('/api/auth/register', otpLimiter, async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', otpLimiter, async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');

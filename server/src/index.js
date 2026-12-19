@@ -233,15 +233,54 @@ app.post('/api/auth/register', otpLimiter, async (req, res) => {
 
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
-    const email = String(req.body?.email || '').trim().toLowerCase();
+    const rawIdentifier =
+      typeof req.body?.identifier === 'string'
+        ? req.body.identifier.trim()
+        : typeof req.body?.email === 'string'
+          ? req.body.email.trim()
+          : '';
+
     const password = String(req.body?.password || '');
-    if (!email || !password) return res.status(400).json({ error: 'Enter your email address and password.' });
+
+    if (!rawIdentifier || !password) {
+      return res.status(400).json({
+        error: 'Enter your email address or phone number and password.'
+      });
+    }
+
+    const isPhone = rawIdentifier.startsWith('+');
+    const phone = isPhone ? normalisePhone(rawIdentifier) : null;
+    const email = isPhone ? null : rawIdentifier.toLowerCase();
+
+    if (isPhone && !phone) {
+      return res.status(400).json({
+        error: 'Enter a valid international phone number.'
+      });
+    }
+
+    if (!isPhone && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 255)) {
+      return res.status(400).json({
+        error: 'Enter a valid email address or international phone number.'
+      });
+    }
+
     const result = await pool.query(
-      `SELECT id, phone, full_name, email, country, password_hash FROM users WHERE email = $1`,
-      [email]
+      `SELECT id, phone, full_name, email, country, password_hash
+       FROM users
+       WHERE ($1::text IS NOT NULL AND email = $1)
+          OR ($2::text IS NOT NULL AND phone = $2)
+       LIMIT 1`,
+      [email, phone]
     );
+
     const user = result.rows[0];
-    if (!user || !(await verifyPassword(password, user.password_hash))) return res.status(401).json({ error: 'Email address or password is incorrect.' });
+
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
+      return res.status(401).json({
+        error: 'Email address or password is incorrect.'
+      });
+    }
+
     delete user.password_hash;
     res.json({ message: 'Signed in.', token: issueToken(user), user });
   } catch (error) {
